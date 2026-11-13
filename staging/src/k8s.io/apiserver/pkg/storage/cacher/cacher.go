@@ -724,6 +724,7 @@ func (c *Cacher) resyncStalledWatchersLocked(stalledWatchers *indexedWatchers, m
 	c.nextResyncResourceVersion = 0
 	for watcher := range stalledWatchers.allWatchers() {
 		watcher.dispatchedResourceVersion = max(watcher.dispatchedResourceVersion, c.watchCache.resourceVersion)
+		watcher.syncedResourceVersion = c.watchCache.resourceVersion
 		c.deleteUnsyncedWatcherLocked(watcher)
 		c.watchers.addWatcher(watcher)
 	}
@@ -893,6 +894,7 @@ func (c *Cacher) Watch(ctx context.Context, key string, opts storage.ListOptions
 		// The watcher gets every event up to the current resourceVersion of the
 		// watch cache from cacheInterval.
 		watcher.dispatchedResourceVersion = max(cacheInterval.resourceVersion, c.watchCache.resourceVersion)
+		watcher.syncedResourceVersion = watcher.dispatchedResourceVersion
 		// Update watcher.forget function once we can compute it.
 		watcher.forget = forgetWatcher(c, watcher)
 		// Update the bookMarkAfterResourceVersion
@@ -1288,7 +1290,10 @@ func (c *Cacher) dispatchEvent(event *watchCacheEvent) {
 
 		c.blockedWatchers = c.blockedWatchers[:0]
 		for _, watcher := range c.watchersBuffer {
-			if c.stallResume && event.ResourceVersion <= watcher.dispatchedResourceVersion {
+			// Skip only the events that the watcher got from the watch cache. The events
+			// of one etcd transaction share a resourceVersion, and the watcher needs
+			// every one of them.
+			if c.stallResume && event.ResourceVersion <= watcher.syncedResourceVersion {
 				c.resyncMetrics.SkippedEvents.Inc()
 				continue
 			}

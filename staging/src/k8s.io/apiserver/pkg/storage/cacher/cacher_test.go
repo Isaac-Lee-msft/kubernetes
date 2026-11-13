@@ -41,6 +41,7 @@ import (
 	examplev1 "k8s.io/apiserver/pkg/apis/example/v1"
 	"k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/storage"
+	"k8s.io/apiserver/pkg/storage/cacher/consistency"
 	"k8s.io/apiserver/pkg/storage/etcd3"
 	etcd3testing "k8s.io/apiserver/pkg/storage/etcd3/testing"
 	storagetesting "k8s.io/apiserver/pkg/storage/testing"
@@ -473,6 +474,14 @@ func TestWatch(t *testing.T) {
 		ctx, cacher, terminate := testSetup(t)
 		t.Cleanup(terminate)
 		storagetesting.RunTestDeleteTriggerWatch(ctx, t, cacher)
+	})
+	t.Run("WatchMultiKeyTransaction", func(t *testing.T) {
+		if consistency.PanicOnCacheInconsistency {
+			t.Skip("the consistency checker panics on events that share a resourceVersion")
+		}
+		ctx, cacher, server, terminate := testSetupWithEtcdServer(t)
+		t.Cleanup(terminate)
+		storagetesting.RunTestWatchMultiKeyTransaction(ctx, t, cacher, server.V3Client.Client)
 	})
 	t.Run("WatchFromNonZero", func(t *testing.T) {
 		ctx, cacher, terminate := testSetup(t)
