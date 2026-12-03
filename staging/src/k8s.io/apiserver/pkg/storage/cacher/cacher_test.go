@@ -460,6 +460,15 @@ func TestKeySchema(t *testing.T) {
 }
 
 func TestWatch(t *testing.T) {
+	for _, watchCacheStallResume := range []bool{false, true} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testWatch(t)
+		})
+	}
+}
+
+func testWatch(t *testing.T) {
 	t.Run("Watch", func(t *testing.T) {
 		ctx, cacher, terminate := testSetup(t)
 		t.Cleanup(terminate)
