@@ -126,12 +126,12 @@ type Config struct {
 
 type watchersMap map[int]*cacheWatcher
 
-func (wm watchersMap) addWatcher(w *cacheWatcher, number int) {
-	wm[number] = w
+func (wm watchersMap) addWatcher(w *cacheWatcher) {
+	wm[w.id] = w
 }
 
-func (wm watchersMap) deleteWatcher(number int) {
-	delete(wm, number)
+func (wm watchersMap) deleteWatcher(w *cacheWatcher) {
+	delete(wm, w.id)
 }
 
 func (wm watchersMap) terminateAll(done func(*cacheWatcher)) {
@@ -146,32 +146,32 @@ type indexedWatchers struct {
 	indexWatchers map[string]watchersMap
 }
 
-func (i *indexedWatchers) addWatcher(w *cacheWatcher, number int, selector watchSelector) {
-	if selector.indexValue != nil {
-		if _, ok := i.indexWatchers[*selector.indexValue]; !ok {
-			i.indexWatchers[*selector.indexValue] = watchersMap{}
+func (i *indexedWatchers) addWatcher(w *cacheWatcher) {
+	if w.selector.indexValue != nil {
+		if _, ok := i.indexWatchers[*w.selector.indexValue]; !ok {
+			i.indexWatchers[*w.selector.indexValue] = watchersMap{}
 		}
-		i.indexWatchers[*selector.indexValue].addWatcher(w, number)
+		i.indexWatchers[*w.selector.indexValue].addWatcher(w)
 	} else {
-		scopedWatchers, ok := i.scopeWatchers[selector.scope]
+		scopedWatchers, ok := i.scopeWatchers[w.selector.scope]
 		if !ok {
 			scopedWatchers = watchersMap{}
-			i.scopeWatchers[selector.scope] = scopedWatchers
+			i.scopeWatchers[w.selector.scope] = scopedWatchers
 		}
-		scopedWatchers.addWatcher(w, number)
+		scopedWatchers.addWatcher(w)
 	}
 }
 
-func (i *indexedWatchers) deleteWatcher(number int, selector watchSelector) {
-	if selector.indexValue != nil {
-		i.indexWatchers[*selector.indexValue].deleteWatcher(number)
-		if len(i.indexWatchers[*selector.indexValue]) == 0 {
-			delete(i.indexWatchers, *selector.indexValue)
+func (i *indexedWatchers) deleteWatcher(w *cacheWatcher) {
+	if w.selector.indexValue != nil {
+		i.indexWatchers[*w.selector.indexValue].deleteWatcher(w)
+		if len(i.indexWatchers[*w.selector.indexValue]) == 0 {
+			delete(i.indexWatchers, *w.selector.indexValue)
 		}
 	} else {
-		i.scopeWatchers[selector.scope].deleteWatcher(number)
-		if len(i.scopeWatchers[selector.scope]) == 0 {
-			delete(i.scopeWatchers, selector.scope)
+		i.scopeWatchers[w.selector.scope].deleteWatcher(w)
+		if len(i.scopeWatchers[w.selector.scope]) == 0 {
+			delete(i.scopeWatchers, w.selector.scope)
 		}
 	}
 }
@@ -584,6 +584,7 @@ func (c *Cacher) Watch(ctx context.Context, key string, opts storage.ListOptions
 		c.watcherMetrics,
 		c.clock,
 		identifier,
+		selector,
 	)
 
 	// note that c.waitUntilWatchCacheFreshAndForceAllEvents must be called without
@@ -629,18 +630,19 @@ func (c *Cacher) Watch(ctx context.Context, key string, opts storage.ListOptions
 			return
 		}
 
+		watcher.id = c.watcherIdx
+		c.watcherIdx++
 		// Update watcher.forget function once we can compute it.
-		watcher.forget = forgetWatcher(c, watcher, c.watcherIdx, selector)
+		watcher.forget = forgetWatcher(c, watcher)
 		// Update the bookMarkAfterResourceVersion
 		watcher.setBookmarkAfterResourceVersion(bookmarkAfterResourceVersionFn())
-		c.watchers.addWatcher(watcher, c.watcherIdx, selector)
+		c.watchers.addWatcher(watcher)
 		addedWatcher = true
 
 		// Add it to the queue only when the client support watch bookmarks.
 		if watcher.allowWatchBookmarks {
 			c.bookmarkWatchers.addWatcherThreadUnsafe(watcher)
 		}
-		c.watcherIdx++
 	}()
 
 	if !addedWatcher {
@@ -1260,7 +1262,7 @@ func (c *Cacher) prepareKey(key string, recursive bool) (string, error) {
 	return storage.PrepareKey(c.resourcePrefix, key, recursive)
 }
 
-func forgetWatcher(c *Cacher, w *cacheWatcher, index int, selector watchSelector) func(bool) {
+func forgetWatcher(c *Cacher, w *cacheWatcher) func(bool) {
 	return func(drainWatcher bool) {
 		c.Lock()
 		defer c.Unlock()
@@ -1268,7 +1270,7 @@ func forgetWatcher(c *Cacher, w *cacheWatcher, index int, selector watchSelector
 		// It's possible that the watcher is already not in the structure (e.g. in case of
 		// simultaneous Stop() and terminateAllWatchers(), but it is safe to call stopLocked()
 		// on a watcher multiple times.
-		c.watchers.deleteWatcher(index, selector)
+		c.watchers.deleteWatcher(w)
 		c.stopWatcherLocked(w, drainWatcher)
 	}
 }
