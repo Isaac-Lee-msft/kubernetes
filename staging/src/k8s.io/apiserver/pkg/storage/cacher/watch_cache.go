@@ -629,6 +629,12 @@ func (w *watchCache) Resync() error {
 	return nil
 }
 
+// checkResourceVersionLocked verifies that the history can still serve events
+// strictly after resourceVersion. This function assumes to be called under the lock.
+func (w *watchCache) checkResourceVersionLocked(resourceVersion uint64) error {
+	return w.history.checkResourceVersionLocked(resourceVersion, w.storage.ListResourceVersion())
+}
+
 func (w *watchCache) getListResourceVersion() uint64 {
 	w.RLock()
 	defer w.RUnlock()

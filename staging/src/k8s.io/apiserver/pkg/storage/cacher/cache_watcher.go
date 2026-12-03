@@ -50,11 +50,18 @@ const (
 	cacheWatcherBookmarkSent
 )
 
+// watcherInput is one item of the input channel of a cacheWatcher: an event to
+// deliver, or an error to deliver before the watch ends.
+type watcherInput struct {
+	event *watchCacheEvent
+	err   error
+}
+
 // cacheWatcher implements watch.Interface
 // this is not thread-safe
 type cacheWatcher struct {
 	id        int
-	input     chan *watchCacheEvent
+	input     chan watcherInput
 	result    chan watch.Event
 	done      chan struct{}
 	filter    filterWithAttrsFunc
@@ -92,6 +99,11 @@ type cacheWatcher struct {
 	state int
 
 	selector watchSelector
+	// dispatchedResourceVersion is the resourceVersion up to which every
+	// matching event was queued to the watcher, from its initial events, the
+	// dispatcher or a resync. It is protected by the Cacher lock, except during
+	// a dispatch to the watcher, which owns it then.
+	dispatchedResourceVersion uint64
 }
 
 func newCacheWatcher(
@@ -111,7 +123,7 @@ func newCacheWatcher(
 		clk = clock.RealClock{}
 	}
 	return &cacheWatcher{
-		input:               make(chan *watchCacheEvent, chanSize),
+		input:               make(chan watcherInput, chanSize),
 		result:              make(chan watch.Event, chanSize),
 		done:                make(chan struct{}),
 		filter:              filter,
@@ -170,10 +182,18 @@ func (c *cacheWatcher) nonblockingAdd(event *watchCacheEvent) bool {
 		return false
 	}
 	select {
-	case c.input <- event:
+	case c.input <- watcherInput{event: event}:
 		c.markBookmarkAfterRvAsReceived(event)
+		c.dispatchedResourceVersion = max(c.dispatchedResourceVersion, event.ResourceVersion)
 		return true
 	default:
+		if event.ResourceVersion > 0 {
+			// Safe to advance to event.ResourceVersion - 1: callers ensure no events
+			// after dispatchedResourceVersion were compacted, all earlier matching
+			// events were already enqueued in ascending order, and on failure the
+			// caller stops dispatching subsequent events to this watcher until resynced.
+			c.dispatchedResourceVersion = max(c.dispatchedResourceVersion, event.ResourceVersion-1)
+		}
 		return false
 	}
 }
@@ -227,7 +247,8 @@ func (c *cacheWatcher) add(event *watchCacheEvent, timer *time.Timer) bool {
 
 	// OK, block sending, but only until timer fires.
 	select {
-	case c.input <- event:
+	case c.input <- watcherInput{event: event}:
+		c.dispatchedResourceVersion = max(c.dispatchedResourceVersion, event.ResourceVersion)
 		return true
 	case <-timer.C:
 		closeFunc()
@@ -452,6 +473,20 @@ func (c *cacheWatcher) sendWatchCacheEvent(event *watchCacheEvent) (builtAt, sen
 	return builtAt, sentAt
 }
 
+func (c *cacheWatcher) sendWatchError(err error) {
+	select {
+	case <-c.done:
+		return
+	default:
+	}
+
+	watchEvent := newWatchErrorEvent(err)
+	select {
+	case c.result <- watchEvent:
+	case <-c.done:
+	}
+}
+
 func (c *cacheWatcher) processInterval(ctx context.Context, cacheInterval *watchCacheInterval, resourceVersion uint64) {
 	defer utilruntime.HandleCrashWithContext(ctx)
 	defer close(c.result)
@@ -547,10 +582,15 @@ func (c *cacheWatcher) process(ctx context.Context, resourceVersion uint64) {
 
 	for {
 		select {
-		case event, ok := <-c.input:
+		case item, ok := <-c.input:
 			if !ok {
 				return
 			}
+			if item.err != nil {
+				c.sendWatchError(item.err)
+				return
+			}
+			event := item.event
 			// only send events newer than resourceVersion
 			// or a bookmark event with an RV equal to resourceVersion
 			// if we haven't sent one to the client

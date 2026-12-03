@@ -44,6 +44,7 @@ import (
 	"k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/storage"
+	"k8s.io/apiserver/pkg/storage/cacher/consistency"
 	"k8s.io/apiserver/pkg/storage/cacher/delegator"
 	"k8s.io/apiserver/pkg/storage/cacher/key"
 	"k8s.io/apiserver/pkg/storage/cacher/metrics"
@@ -77,6 +78,14 @@ const (
 	// defaultBookmarkFrequency defines how frequently watch bookmarks should be send
 	// in addition to sending a bookmark right before watch deadline.
 	defaultBookmarkFrequency = time.Minute
+
+	// watcherResyncPeriod defines how frequently unsynchronized watchers are resynced
+	// with the watch cache.
+	watcherResyncPeriod = 100 * time.Millisecond
+
+	// defaultMaxResyncEvents bounds the number of watch cache history events scanned in
+	// a single resyncStalledWatchersLocked pass while holding locks.
+	defaultMaxResyncEvents = 1000
 )
 
 // Config contains the configuration for a given Cache.
@@ -123,6 +132,10 @@ type Config struct {
 	Codec runtime.Codec
 
 	Clock clock.WithTicker
+
+	// MaxResyncEvents bounds the number of watch cache history events scanned in a single
+	// stalled watcher resync pass. Zero means defaultMaxResyncEvents.
+	MaxResyncEvents int
 }
 
 type watchersMap map[int]*cacheWatcher
@@ -325,9 +338,13 @@ type Cacher struct {
 	stopCh   chan struct{}
 	stopWg   sync.WaitGroup
 
-	clock clock.Clock
+	clock clock.WithTicker
 	// timer is used to avoid unnecessary allocations in underlying watchers.
 	timer *time.Timer
+
+	// stallResume is the value of the WatchCacheStallResume feature gate when
+	// the cacher was created.
+	stallResume bool
 
 	// dispatching determines whether there is currently dispatching of
 	// any event in flight.
@@ -335,6 +352,12 @@ type Cacher struct {
 	// watchersBuffer is a list of watchers potentially interested in currently
 	// dispatched event.
 	watchersBuffer []*cacheWatcher
+	// unsyncedWatchers holds the watchers that fell behind: their buffer was full
+	// when an event was dispatched to them. They get no events from the dispatcher
+	// until a resync sends them the events they missed from the watch cache
+	// history and moves them back to watchers.
+	unsyncedWatchers watchersMap
+	maxResyncEvents  int
 	// blockedWatchers is a list of watchers whose buffer is currently full.
 	blockedWatchers []*cacheWatcher
 	// watchersToStop is a list of watchers that were supposed to be stopped
@@ -382,6 +405,10 @@ func NewCacherFromConfig(config Config) (*Cacher, error) {
 	if config.Clock == nil {
 		config.Clock = clock.RealClock{}
 	}
+	maxResyncEvents := config.MaxResyncEvents
+	if maxResyncEvents <= 0 {
+		maxResyncEvents = defaultMaxResyncEvents
+	}
 	objType := reflect.TypeOf(obj)
 	resourcePrefix := config.ResourcePrefix
 	if resourcePrefix == "" {
@@ -419,6 +446,9 @@ func NewCacherFromConfig(config Config) (*Cacher, error) {
 		stopCh:           stopCh,
 		clock:            config.Clock,
 		timer:            time.NewTimer(time.Duration(0)),
+		stallResume:      utilfeature.DefaultFeatureGate.Enabled(features.WatchCacheStallResume),
+		unsyncedWatchers: make(watchersMap),
+		maxResyncEvents:  maxResyncEvents,
 		bookmarkWatchers: newTimeBucketWatchers(config.Clock, defaultBookmarkFrequency),
 		watcherMetrics:   metrics.NewWatcherMetricsObservers(config.GroupResource),
 	}
@@ -474,6 +504,9 @@ func NewCacherFromConfig(config Config) (*Cacher, error) {
 	}
 
 	go cacher.dispatchEvents()
+	if cacher.stallResume {
+		cacher.startBackgroundResync()
+	}
 	go progressRequester.Run(stopCh)
 
 	cacher.stopWg.Add(1)
@@ -510,6 +543,157 @@ func (c *Cacher) startCaching(stopChannel <-chan struct{}) {
 	if err != nil {
 		klog.Errorf("cacher (%v): unexpected ListAndWatch error: %v; reinitializing...", c.groupResource.String(), err)
 		metrics.WatchCacheInitializationErrors.WithLabelValues(c.groupResource.Group, c.groupResource.Resource).Inc()
+	}
+}
+
+func (c *Cacher) startBackgroundResync() {
+	c.stopWg.Add(1)
+	ticker := c.clock.NewTicker(watcherResyncPeriod)
+	go func() {
+		defer c.stopWg.Done()
+		defer ticker.Stop()
+		for {
+			select {
+			case <-c.stopCh:
+				return
+			case <-ticker.C():
+				c.resyncWatchers()
+			}
+		}
+	}()
+}
+
+// resyncWatchers sends the stalled watchers the events they missed from the
+// watch cache history. A watcher that caught up goes back to the dispatcher.
+// A watcher whose missed events are no longer in the history gets a
+// "too old resource version" error and is stopped.
+func (c *Cacher) resyncWatchers() {
+	c.RLock()
+	hasUnsynced := len(c.unsyncedWatchers) > 0
+	c.RUnlock()
+	if !hasUnsynced {
+		return
+	}
+
+	c.watchCache.RLock()
+	defer c.watchCache.RUnlock()
+
+	c.Lock()
+	defer c.Unlock()
+
+	if !c.Ready() {
+		return
+	}
+
+	var stalledWatchers indexedWatchers
+	var minResourceVersion uint64
+
+	for _, watcher := range c.unsyncedWatchers {
+		if watcher.stopped {
+			c.unsyncedWatchers.deleteWatcher(watcher)
+			continue
+		}
+		if len(watcher.input) == cap(watcher.input) {
+			continue
+		}
+		if err := c.watchCache.checkResourceVersionLocked(watcher.dispatchedResourceVersion); err != nil {
+			c.unsyncedWatchers.deleteWatcher(watcher)
+			metrics.TerminatedWatchersCounter.WithLabelValues(c.groupResource.Group, c.groupResource.Resource).Inc()
+			klog.V(1).Infof("Terminating stalled %v watcher, the watch cache history no longer has the events after resourceVersion %d: %v. len(c.input) = %v, len(c.result) = %v", c.groupResource.String(), watcher.dispatchedResourceVersion, watcher.identifier, len(watcher.input), len(watcher.result))
+			watcher.input <- watcherInput{err: err}
+			// Drain input so watcher.done stays open until process() delivers
+			// the queued watch.Error event; non-draining stop closes watcher.done
+			// immediately, causing sendWatchError to drop the error.
+			c.stopWatcherLocked(watcher, true)
+			continue
+		}
+		if stalledWatchers.empty() {
+			stalledWatchers = indexedWatchers{
+				scopeWatchers: make(map[namespacedName]watchersMap),
+				indexWatchers: make(map[string]watchersMap),
+			}
+			minResourceVersion = watcher.dispatchedResourceVersion
+		} else if watcher.dispatchedResourceVersion < minResourceVersion {
+			minResourceVersion = watcher.dispatchedResourceVersion
+		}
+		stalledWatchers.addWatcher(watcher)
+	}
+
+	if !stalledWatchers.empty() {
+		c.resyncStalledWatchersLocked(&stalledWatchers, minResourceVersion)
+	}
+}
+
+func (c *Cacher) resyncStalledWatchersLocked(stalledWatchers *indexedWatchers, minResourceVersion uint64) {
+	processedEvents := 0
+	for rawEvent := range c.watchCache.history.eventsAfterLocked(minResourceVersion) {
+		if processedEvents >= c.maxResyncEvents {
+			for watcher := range stalledWatchers.allWatchers() {
+				watcher.dispatchedResourceVersion = max(watcher.dispatchedResourceVersion, rawEvent.ResourceVersion-1)
+			}
+			return
+		}
+		processedEvents++
+
+		accessor, err := meta.Accessor(rawEvent.Object)
+		if err != nil {
+			klog.ErrorS(err, "Failed to access object metadata during stalled watcher resync", "resource", c.groupResource, "resourceVersion", rawEvent.ResourceVersion)
+			if consistency.PanicOnCacheInconsistency {
+				panic(fmt.Sprintf("Failed to access object metadata during stalled watcher resync, resource: %q, resourceVersion: %d, err: %v", c.groupResource, rawEvent.ResourceVersion, err))
+			}
+			return
+		}
+		namespace := accessor.GetNamespace()
+		name := accessor.GetName()
+		triggerValues, triggerSupported := c.triggerValuesThreadUnsafe(rawEvent)
+		var eventToSend *watchCacheEvent
+
+		for watcher := range stalledWatchers.allMatchingWatchers(namespace, name, triggerValues, triggerSupported) {
+			if rawEvent.ResourceVersion <= watcher.dispatchedResourceVersion {
+				continue
+			}
+			if eventToSend == nil {
+				eventToSend = c.prepareEventForDispatch(rawEvent)
+			}
+			if !watcher.nonblockingAdd(eventToSend) {
+				stalledWatchers.deleteWatcher(watcher)
+				if stalledWatchers.empty() {
+					break
+				}
+			}
+		}
+		if stalledWatchers.empty() {
+			return
+		}
+	}
+
+	for watcher := range stalledWatchers.allWatchers() {
+		watcher.dispatchedResourceVersion = max(watcher.dispatchedResourceVersion, c.watchCache.resourceVersion)
+		c.unsyncedWatchers.deleteWatcher(watcher)
+		c.watchers.addWatcher(watcher)
+	}
+}
+
+func (i *indexedWatchers) empty() bool {
+	return len(i.scopeWatchers) == 0 && len(i.indexWatchers) == 0
+}
+
+func (i *indexedWatchers) allWatchers() iter.Seq[*cacheWatcher] {
+	return func(yield func(*cacheWatcher) bool) {
+		for _, watchers := range i.scopeWatchers {
+			for _, watcher := range watchers {
+				if !yield(watcher) {
+					return
+				}
+			}
+		}
+		for _, watchers := range i.indexWatchers {
+			for _, watcher := range watchers {
+				if !yield(watcher) {
+					return
+				}
+			}
+		}
 	}
 }
 
@@ -633,6 +817,9 @@ func (c *Cacher) Watch(ctx context.Context, key string, opts storage.ListOptions
 
 		watcher.id = c.watcherIdx
 		c.watcherIdx++
+		// The watcher gets every event up to the current resourceVersion of the
+		// watch cache from cacheInterval.
+		watcher.dispatchedResourceVersion = max(cacheInterval.resourceVersion, c.watchCache.resourceVersion)
 		// Update watcher.forget function once we can compute it.
 		watcher.forget = forgetWatcher(c, watcher)
 		// Update the bookMarkAfterResourceVersion
@@ -1018,34 +1205,27 @@ func (c *Cacher) dispatchEvent(event *watchCacheEvent) {
 	// not be blocked by slower ones.
 	if event.Type == watch.Bookmark {
 		for _, watcher := range c.watchersBuffer {
+			if c.stallResume && event.ResourceVersion < watcher.dispatchedResourceVersion {
+				continue
+			}
 			watcher.nonblockingAdd(event)
 		}
 	} else {
-		// Set up caching of object serializations only for dispatching this event.
-		//
-		// Storing serializations in memory would result in increased memory usage,
-		// but it would help for caching encodings for watches started from old
-		// versions. However, we still don't have a convincing data that the gain
-		// from it justifies increased memory usage, so for now we drop the cached
-		// serializations after dispatching this event.
-		//
-		// Given that CachingObject is just wrapping the object and not perfoming
-		// deep-copying (until some field is explicitly being modified), we create
-		// it unconditionally to ensure safety and reduce deep-copying.
-		//
-		// Make a shallow copy to allow overwriting Object and PrevObject.
-		wcEvent := *event
-		setCachingObjects(&wcEvent, c.versioner)
-		event = &wcEvent
+		event = c.prepareEventForDispatch(event)
 
 		c.blockedWatchers = c.blockedWatchers[:0]
 		for _, watcher := range c.watchersBuffer {
+			if c.stallResume && event.ResourceVersion <= watcher.dispatchedResourceVersion {
+				continue
+			}
 			if !watcher.nonblockingAdd(event) {
 				c.blockedWatchers = append(c.blockedWatchers, watcher)
 			}
 		}
 
-		if len(c.blockedWatchers) > 0 {
+		// With WatchCacheStallResume the blocked watchers are not waited for:
+		// finishDispatching moves them to unsyncedWatchers.
+		if !c.stallResume && len(c.blockedWatchers) > 0 {
 			// dispatchEvent is called very often, so arrange
 			// to reuse timers instead of constantly allocating.
 			startTime := time.Now()
@@ -1077,6 +1257,25 @@ func (c *Cacher) dispatchEvent(event *watchCacheEvent) {
 	}
 }
 
+func (c *Cacher) prepareEventForDispatch(event *watchCacheEvent) *watchCacheEvent {
+	// Set up caching of object serializations only for dispatching this event.
+	//
+	// Storing serializations in memory would result in increased memory usage,
+	// but it would help for caching encodings for watches started from old
+	// versions. However, we still don't have a convincing data that the gain
+	// from it justifies increased memory usage, so for now we drop the cached
+	// serializations after dispatching this event.
+	//
+	// Given that CachingObject is just wrapping the object and not perfoming
+	// deep-copying (until some field is explicitly being modified), we create
+	// it unconditionally to ensure safety and reduce deep-copying.
+	//
+	// Make a shallow copy to allow overwriting Object and PrevObject.
+	wcEvent := *event
+	setCachingObjects(&wcEvent, c.versioner)
+	return &wcEvent
+}
+
 func (c *Cacher) startDispatchingBookmarkEventsLocked() {
 	// Pop already expired watchers. However, explicitly ignore stopped ones,
 	// as we don't delete watcher from bookmarkWatchers when it is stopped.
@@ -1087,8 +1286,13 @@ func (c *Cacher) startDispatchingBookmarkEventsLocked() {
 			if watcher.stopped {
 				continue
 			}
-			c.watchersBuffer = append(c.watchersBuffer, watcher)
 			c.expiredBookmarkWatchers = append(c.expiredBookmarkWatchers, watcher)
+			if _, unsynced := c.unsyncedWatchers[watcher.id]; unsynced {
+				// Keep unsynced watchers scheduled for future bookmarks without
+				// writing to watcher.input concurrently with resyncWatchers.
+				continue
+			}
+			c.watchersBuffer = append(c.watchersBuffer, watcher)
 		}
 	}
 }
@@ -1207,6 +1411,18 @@ func (c *Cacher) finishDispatching() {
 	}
 	c.watchersToStop = c.watchersToStop[:0]
 
+	if c.stallResume {
+		for _, watcher := range c.blockedWatchers {
+			if watcher.stopped {
+				continue
+			}
+			c.watchers.deleteWatcher(watcher)
+			c.unsyncedWatchers.addWatcher(watcher)
+		}
+	}
+	clear(c.blockedWatchers)
+	c.blockedWatchers = c.blockedWatchers[:0]
+
 	for _, watcher := range c.expiredBookmarkWatchers {
 		if watcher.stopped {
 			continue
@@ -1221,6 +1437,9 @@ func (c *Cacher) terminateAllWatchers() {
 	c.Lock()
 	defer c.Unlock()
 	c.watchers.terminateAll(c.groupResource, func(watcher *cacheWatcher) {
+		c.stopWatcherLocked(watcher, false)
+	})
+	c.unsyncedWatchers.terminateAll(func(watcher *cacheWatcher) {
 		c.stopWatcherLocked(watcher, false)
 	})
 }
@@ -1289,6 +1508,7 @@ func forgetWatcher(c *Cacher, w *cacheWatcher) func(bool) {
 		// simultaneous Stop() and terminateAllWatchers(), but it is safe to call stopLocked()
 		// on a watcher multiple times.
 		c.watchers.deleteWatcher(w)
+		c.unsyncedWatchers.deleteWatcher(w)
 		c.stopWatcherLocked(w, drainWatcher)
 	}
 }
@@ -1449,28 +1669,31 @@ type errWatcher struct {
 }
 
 func newErrWatcher(err error) *errWatcher {
-	// Create an error event
-	errEvent := watch.Event{Type: watch.Error}
-	switch err := err.(type) {
-	case runtime.Object:
-		errEvent.Object = err
-	case *errors.StatusError:
-		errEvent.Object = &err.ErrStatus
-	default:
-		errEvent.Object = &metav1.Status{
-			Status:  metav1.StatusFailure,
-			Message: err.Error(),
-			Reason:  metav1.StatusReasonInternalError,
-			Code:    http.StatusInternalServerError,
-		}
-	}
-
 	// Create a watcher with room for a single event, populate it, and close the channel
 	watcher := &errWatcher{result: make(chan watch.Event, 1)}
-	watcher.result <- errEvent
+	watcher.result <- newWatchErrorEvent(err)
 	close(watcher.result)
 
 	return watcher
+}
+
+func newWatchErrorEvent(err error) watch.Event {
+	switch err := err.(type) {
+	case runtime.Object:
+		return watch.Event{Type: watch.Error, Object: err}
+	case *errors.StatusError:
+		return watch.Event{Type: watch.Error, Object: &err.ErrStatus}
+	default:
+		return watch.Event{
+			Type: watch.Error,
+			Object: &metav1.Status{
+				Status:  metav1.StatusFailure,
+				Message: err.Error(),
+				Reason:  metav1.StatusReasonInternalError,
+				Code:    http.StatusInternalServerError,
+			},
+		}
+	}
 }
 
 func (c *Cacher) ShouldDelegateExactRV(resourceVersion string, recursive bool) (delegator.Result, error) {
